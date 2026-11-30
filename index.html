@@ -216,6 +216,10 @@ const EXCLUDED = new Set(['BD3','HV15','HV22','HV24','HV62','HV63','HV73','ND21'
   'ST39','ST69','ST83','ST86','WLM19','WLM20','WLM36','WLM38','WLM4','WLM9','WV2','SOTW1','WV26']);
 
 const todayStr = () => new Date().toISOString().split('T')[0];
+// Auto-log catch-up (30 Nov 2026): on load, also log delivery bags for checkouts on the
+// last CATCHUP_DAYS days that nobody logged (e.g. a weekend when the app wasn't opened).
+const CATCHUP_DAYS = 3;
+const shiftDay = (ds, n) => { const d = new Date(ds + 'T12:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().split('T')[0]; };
 const fmtDate = d => d ? new Date(d+'T12:00:00').toLocaleDateString('en-GB',{weekday:'short',day:'numeric',month:'short'}) : '';
 const fmtDateLong = d => d ? new Date(d+'T12:00:00').toLocaleDateString('en-GB',{weekday:'long',day:'numeric',month:'long',year:'numeric'}) : '';
 const getDayName = d => new Date(d+'T12:00:00').toLocaleDateString('en-GB',{weekday:'long'});
@@ -381,10 +385,12 @@ function App() {
       }
       // Fetch today's checkouts from checkouts.json
       let todaysCheckoutList = [];
+      let coPlan = null;   // the whole checkouts.json, kept for the catch-up plan
       try {
         const coResp = await fetch(GITHUB_JSON_URL + '?t=' + Date.now());
         if (coResp.ok) {
           const coData = await coResp.json();
+          coPlan = coData;
           const td = todayStr();
           todaysCheckoutList = coData[td] || [];
           setTodayCheckouts(coData[td] || []);
@@ -410,49 +416,82 @@ function App() {
         localSave('gl:cache', data);
         setLastSync(new Date().toLocaleTimeString('en-GB'));
 
-        // ── AUTO-LOG today's delivery bags (added 14 Sep 2026) ────────────────
-        // The moment the first device loads with fresh shared data, create a
-        // delivery-out (stock-out) for every checkout due TODAY that has no
-        // stock-out logged yet — full standard set, deducts the shelf, no staff
-        // action and no button. This removes the step staff kept forgetting.
-        // Idempotent: skips any lodge already logged (by staff, the alert, or an
-        // earlier auto-run), and re-reads the latest shared state right before
-        // writing, so opening the app on several phones never doubles a bag.
-        // Shorts are handled off-app on the manual list, per ops.
+        // ── AUTO-LOG delivery bags: today, plus catch-up for missed days ─────────
+        // 14 Sep 2026: the first device to load with fresh shared data creates a
+        // delivery-out (stock-out) for every checkout due TODAY that has none yet —
+        // full standard set, deducts the shelf, no staff action.
+        // 30 Nov 2026 (catch-up): it only ever logged TODAY, so a day when nobody
+        // opened the app (a weekend) was never logged and its bag-ins warned "no
+        // delivery in the last 3 days". Now every load also (1) saves the checkout
+        // list for the days ahead to Supabase key 'checkoutplan', and (2) logs any
+        // checkout from the last CATCHUP_DAYS days that still has no delivery-out,
+        // dated on its real checkout day (⚡ AUTO, catchUp: true).
+        // A lodge-day counts as handled if ANY delivery-out exists for it, including
+        // one returned unused (so a "Return unused" is never re-logged), or if the
+        // checkout was dismissed as a phantom. Idempotent; re-reads the shared state
+        // right before writing, so several phones never double a bag.
         try {
           const td = todayStr();
           const lodgeSets = data.lodges || {};
-          if (todaysCheckoutList && todaysCheckoutList.length) {
+          // 1. Keep the plan: past days as last seen (only the last week), days from today as in checkouts.json now.
+          let plan = await supaGet('checkoutplan');
+          plan = (plan && typeof plan === 'object' && !Array.isArray(plan)) ? plan : {};
+          if (coPlan) {
+            const keepFrom = shiftDay(td, -(CATCHUP_DAYS + 4));
+            const next = {};
+            Object.keys(plan).forEach(d => { if (!d.startsWith('_') && d >= keepFrom && d < td && Array.isArray(plan[d])) next[d] = plan[d]; });
+            Object.keys(coPlan).forEach(d => { if (!d.startsWith('_') && d >= td && Array.isArray(coPlan[d])) next[d] = coPlan[d]; });
+            const changed = JSON.stringify(Object.keys(next).sort().map(d => [d, next[d]])) !==
+                            JSON.stringify(Object.keys(plan).filter(d => !d.startsWith('_')).sort().map(d => [d, plan[d]]));
+            if (changed) { next._updated = new Date().toISOString(); await supaSet('checkoutplan', next); }
+            plan = next;
+          }
+          // 2. Which lodge-days might need a bag: the last CATCHUP_DAYS days from the plan, then today.
+          const days = [];
+          for (let k = CATCHUP_DAYS; k >= 1; k--) {
+            const d = shiftDay(td, -k);
+            if (Array.isArray(plan[d]) && plan[d].length) days.push([d, plan[d]]);
+          }
+          if (todaysCheckoutList && todaysCheckoutList.length) days.push([td, todaysCheckoutList]);
+          if (days.length) {
             const freshCounts = await supaGet('counts');
             const baseCounts  = pruneOld(Array.isArray(freshCounts) ? freshCounts : (data.counts || []));
-            const freshShelf  = await supaGet('shelf');
-            const shelfNow    = (freshShelf && typeof freshShelf === 'object') ? freshShelf : (data.shelf || {});
-            const alreadyOut  = new Set(
-              baseCounts
-                .filter(c => c && c.type === 'stockout' && c.forCheckoutDate === td && !c.returnedUnused)
-                .map(c => c.lodge)
-            );
-            const toLog = todaysCheckoutList.filter(l => lodgeSets[l] && !alreadyOut.has(l));
+            const freshDism   = await supaGet('dismissedcheckouts');
+            const dismissed   = (freshDism && typeof freshDism === 'object') ? freshDism : (data.dismissedCheckouts || {});
+            const handled = new Set();
+            baseCounts.forEach(c => {
+              if (c && c.type === 'stockout' && c.lodge) handled.add(c.lodge + '|' + (c.forCheckoutDate || c.date));
+            });
+            const toLog = [];
+            days.forEach(([d, list]) => list.forEach(l => {
+              const key = l + '|' + d;
+              if (lodgeSets[l] && !handled.has(key) && !dismissed[key]) { toLog.push([d, l]); handled.add(key); }
+            }));
             if (toLog.length) {
+              const freshShelf  = await supaGet('shelf');
+              const shelfNow    = (freshShelf && typeof freshShelf === 'object') ? freshShelf : (data.shelf || {});
               const newEntries = [];
+              const audits     = [];
               const newShelf   = {...shelfNow};
               const idBase     = Date.now();
-              toLog.forEach((l, i) => {
+              toLog.forEach(([d, l], i) => {
                 const set = lodgeSets[l] || {};
                 const actual = {};
                 ITEMS.forEach(it => { if ((set[it] || 0) > 0) actual[it] = set[it]; });
                 const totalOut = Object.values(actual).reduce((s, v) => s + v, 0);
-                newEntries.push({
+                const entry = {
                   id: idBase + i, type: 'stockout', lodge: l,
-                  date: td, forCheckoutDate: td, actual,
+                  date: d, forCheckoutDate: d, actual,
                   staffName: 'auto', auto: true, ts: new Date().toISOString()
-                });
+                };
+                if (d < td) entry.catchUp = true;
+                newEntries.push(entry);
                 ITEMS.forEach(it => { if (actual[it]) newShelf[it] = (newShelf[it] || 0) - actual[it]; });
-                supaAudit('stockout_saved', {
-                  lodge: l, date: td, forCheckoutDate: td, staffName: 'auto',
+                audits.push({
+                  lodge: l, date: d, forCheckoutDate: d, staffName: 'auto',
                   totalOut, qty: {...actual},
                   delta: Object.fromEntries(Object.entries(actual).map(([k, v]) => [k, -v])),
-                  note: 'auto-logged on app load'
+                  note: d < td ? 'auto-logged on app load (catch-up: checkout ' + d + ' had no delivery logged)' : 'auto-logged on app load'
                 });
               });
               const mergedCounts = pruneOld([...newEntries, ...baseCounts]);
@@ -463,7 +502,9 @@ function App() {
               if (okS) setShelf(newShelf);
               updateCache({counts: mergedCounts, shelf: newShelf});
               setLastSync(new Date().toLocaleTimeString('en-GB'));
-              console.log('[auto-log] ' + toLog.length + ' delivery bag(s) for ' + td + ': ' + toLog.join(', '));
+              // One audit write at a time (each one reads then rewrites the log).
+              for (const a of audits) await supaAudit('stockout_saved', a);
+              console.log('[auto-log] ' + toLog.length + ' delivery bag(s): ' + toLog.map(([d, l]) => l + (d < td ? ' (' + d + ', catch-up)' : '')).join(', '));
             }
           }
         } catch(e) { console.error('auto-log failed:', e); }
