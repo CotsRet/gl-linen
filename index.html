@@ -162,6 +162,12 @@ const {useState, useEffect, useCallback} = React;
 const ITEMS = ['Bath Sheet','Bath Mat','Hand Towel','S King D','S King S',
                'King D','King S','Single D','Single S','Pillow C','Oxford','Tea Towel'];
 
+// Tea towels (17 Dec 2026): still sent OUT in every bag (so they aren't forgotten),
+// but no longer collected back for GL (cleaning packs), so a bag-in count never
+// expects them. Used only by Count In.
+const BAG_IN_SKIP = new Set(['Tea Towel']);
+const bagInExpected = set => Object.fromEntries(Object.entries(set || {}).filter(([k]) => !BAG_IN_SKIP.has(k)));
+
 const DEFAULT_LODGES = {
   'CR28':{'Bath Sheet':4,'Bath Mat':1,'Hand Towel':2,'King D':1,'King S':1,'Single D':2,'Single S':2,'Pillow C':8,'Tea Towel':2},
   'CR79':{'Bath Sheet':6,'Bath Mat':1,'Hand Towel':2,'King D':1,'King S':1,'Single D':4,'Single S':4,'Pillow C':12,'Tea Towel':2},
@@ -1126,7 +1132,7 @@ function CountTab({lodges, counts, saveCounts, shelf, saveShelf, todayCheckouts,
       const ok = window.confirm(`⚠️ No delivery recorded for ${selected} in the last 3 days.\n\nAre you sure you want to submit a bag in count?\n\nIf clean linen was sent, please record it in the Delivery tab first.`);
       if (!ok) return;
     }
-    const expected = lodges[selected]||{};
+    const expected = bagInExpected(lodges[selected]);
     // Treat any unsubmitted item with expected > 0 as 0 (not counted = missing)
     const actual = {};
     Object.keys(expected).forEach(item => {
@@ -1245,7 +1251,7 @@ function CountTab({lodges, counts, saveCounts, shelf, saveShelf, todayCheckouts,
       </div>;
     })()}
     {selected && (() => {
-      const expected = lodges[selected]||{};
+      const expected = bagInExpected(lodges[selected]);
       const items = ITEMS.filter(i=>(expected[i]||0)>0);
       return <div className="card">
         <div style={{display:'flex',alignItems:'center',justifyContent:'space-between',marginBottom:16}}>
