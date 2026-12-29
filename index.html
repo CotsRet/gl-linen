@@ -254,7 +254,17 @@ const supaGet = async (key) => {
   } catch(e) { return null; }
 };
 
-const supaAudit = async (action, details) => {
+// History writes, one at a time (29 Dec 2026). Each write reads the whole log and
+// writes it back, so two at once (e.g. a bag-out's stock audit and its count audit)
+// overwrote each other and about 1 in 4 bag-outs went missing from History. Calls
+// on this device now queue; each keeps the time it was made.
+let _auditChain = Promise.resolve();
+const supaAudit = (action, details) => {
+  const callTs = new Date().toISOString();
+  _auditChain = _auditChain.then(() => _supaAuditNow(action, {ts: callTs, ...(details || {})})).catch(() => {});
+  return _auditChain;
+};
+const _supaAuditNow = async (action, details) => {
   try {
     // Read existing audit log
     const r = await fetch(SUPA_URL + '/rest/v1/gl_data?key=eq.auditlog&select=value', {
