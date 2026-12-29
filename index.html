@@ -93,6 +93,10 @@ input::placeholder{color:var(--text3)}
 .stock-label{font-size:11px;color:var(--text3);text-transform:uppercase;letter-spacing:.5px;margin-bottom:6px}
 .stock-val{font-size:22px;font-weight:700;font-family:'DM Mono',monospace}
 .stock-val.low{color:var(--red)}.stock-val.ok{color:var(--green)}.stock-val.warn{color:var(--amber)}
+.stock-after{font-size:11.5px;color:var(--text3);margin-top:4px;font-family:'DM Mono',monospace}
+.stock-after.on{color:var(--text);font-weight:700}
+.bags-bar{background:var(--surf2);border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin-bottom:12px;font-size:13px}
+.bags-bar.on{border-color:#2d9e5f;background:rgba(45,158,95,0.08)}
 .fc-day{background:var(--surf);border:1px solid var(--border);border-radius:var(--radius);padding:14px;margin-bottom:10px}
 .fc-day-header{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px}
 .fc-day-name{font-size:15px;font-weight:700}
@@ -773,7 +777,7 @@ function App() {
         {tab==='alerts'     && <AlertsTab lodges={lodges} counts={counts} saveCounts={saveCounts} shelf={shelf} saveShelf={saveShelf} todayCheckouts={todayCheckouts} deferred={deferred} saveDeferred={saveDeferred} dismissedCheckouts={dismissedCheckouts}/>}
         {tab==='glflow'     && <GlFlowTab glFlow={glFlow} saveGlFlow={saveGlFlow} counts={counts} watchList={watchList} saveWatch={saveWatch} shelf={shelf} saveShelf={saveShelf}/>}
         {tab==='forecast'   && <ForecastTab shelf={shelf} lodges={lodges} season={season} saveSeason={saveSeason} glFlow={glFlow} counts={counts}/>}
-        {tab==='warehouse'  && <StockTab shelf={shelf} saveShelf={saveShelf}/>}
+        {tab==='warehouse'  && <StockTab shelf={shelf} saveShelf={saveShelf} lodges={lodges} counts={counts} allCheckouts={allCheckouts} dismissedCheckouts={dismissedCheckouts}/>}
         {tab==='lodgestock' && <LodgeStockTab lodges={lodges} lodgeStatus={lodgeStatus} saveLodgeStatus={saveLodgeStatus} pendingReturns={pendingReturns} savePendingReturns={savePendingReturns} shelf={shelf} saveShelf={saveShelf}/>}
         {tab==='glsummary'  && <GlSummaryTab glFlow={glFlow} watchList={watchList}/>}
         {tab==='daily'      && <DailyReportTab counts={counts} todayCheckouts={todayCheckouts} deferred={deferred} saveDeferred={saveDeferred} lodges={lodges} shelf={shelf} saveShelf={saveShelf} saveCounts={saveCounts}/>}
@@ -1571,7 +1575,47 @@ function AlertsTab({counts, saveCounts, shelf, saveShelf, todayCheckouts, deferr
 }
 
 // ── STOCK TAB ─────────────────────────────────────────────────────────────────
-function StockTab({shelf, saveShelf}) {
+function StockTab({shelf, saveShelf, lodges, counts, allCheckouts, dismissedCheckouts}) {
+  // ── Tomorrow's bags (29 Dec 2026) ─────────────────────────────────────────
+  // Bags for tomorrow's checkouts are often made up the day before, but they only
+  // come off the shelf in the app when tomorrow's delivery is logged (automatically,
+  // on the first app open that day). So a count taken after they're made up looks
+  // short. Every tile shows what the shelf will be once tomorrow's bags are out, and
+  // the switch "Tomorrow's bags are made up" (shared, key 'bagsmadeup' = {date, by,
+  // ts}; only counts while date is tomorrow, so it switches itself off) makes the
+  // stock check compare against that figure. The stock itself is never changed by
+  // this: tomorrow's delivery logging still takes the bags off as normal.
+  const tmrw = shiftDay(todayStr(), 1);
+  const [bagsFlag, setBagsFlag] = useState(null);
+  useEffect(() => { let live = true; supaGet('bagsmadeup').then(v => { if (live) setBagsFlag(v); }); return () => { live = false; }; }, []);
+  const tmrwBags = (() => {
+    const sets = lodges || {};
+    const dism = dismissedCheckouts || {};
+    const out = new Set((counts || []).filter(c => c && c.type === 'stockout' && !c.returnedUnused &&
+                         (c.forCheckoutDate || c.date) === tmrw).map(c => c.lodge));
+    const list = ((allCheckouts || {})[tmrw] || []).filter(l => sets[l] && !dism[l + '|' + tmrw] && !out.has(l));
+    const qty = {};
+    list.forEach(l => ITEMS.forEach(it => { const n = (sets[l] || {})[it] || 0; if (n > 0) qty[it] = (qty[it] || 0) + n; }));
+    return {list, qty};
+  })();
+  const madeUp = !!(bagsFlag && bagsFlag.date === tmrw) && tmrwBags.list.length > 0;
+  const bagQ = it => madeUp ? (tmrwBags.qty[it] || 0) : 0;   // what the made-up bags hold, when the switch is on
+  const toggleBags = async () => {
+    if (madeUp) {
+      if (!window.confirm("Switch off \"Tomorrow's bags are made up\"?")) return;
+      const v = {date: null, by: '', ts: new Date().toISOString()};
+      setBagsFlag(v); await supaSet('bagsmadeup', v);
+      supaAudit('bags_made_up_off', {date: tmrw});
+      return;
+    }
+    const by = window.prompt(`Tomorrow's ${tmrwBags.list.length} bag(s) are made up?\n\n${tmrwBags.list.join(', ')}\n\nThe stock check will then compare your count with the shelf AFTER these bags. Nothing is taken off the stock now; tomorrow's delivery logging does that as usual.\n\nYour name:`, '');
+    if (by === null) return;
+    if (!by.trim()) { alert('Please enter your name.'); return; }
+    const v = {date: tmrw, by: by.trim(), ts: new Date().toISOString(), lodges: tmrwBags.list};
+    setBagsFlag(v); await supaSet('bagsmadeup', v);
+    supaAudit('bags_made_up_on', {date: tmrw, staffName: by.trim(), lodges: tmrwBags.list, qty: {...tmrwBags.qty}});
+  };
+
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState({});
   const [adminName, setAdminName] = useState('');
@@ -1647,7 +1691,7 @@ function StockTab({shelf, saveShelf}) {
 
   const startCheck = () => {
     const init = {};
-    ITEMS.forEach(i => { init[i] = shelf[i] || 0; });
+    ITEMS.forEach(i => { init[i] = (shelf[i] || 0) - bagQ(i); });
     setPhys(init);
     setAdminName('');
     setChecking(true);
@@ -1662,9 +1706,9 @@ function StockTab({shelf, saveShelf}) {
     const variances = {};
     let totalApp = 0, totalPhys = 0, totalVar = 0;
     ITEMS.forEach(item => {
-      const app = shelf[item] || 0;
+      const app = (shelf[item] || 0) - bagQ(item);          // what should be loose on the shelf now
       const counted = Math.max(0, phys[item] || 0);
-      newShelf[item] = counted;
+      newShelf[item] = counted + bagQ(item);                 // made-up bags come off tomorrow, when they're logged
       const v = counted - app;
       if (v !== 0) variances[item] = v;
       totalApp += app; totalPhys += counted; totalVar += v;
@@ -1672,11 +1716,13 @@ function StockTab({shelf, saveShelf}) {
     const offItems = Object.keys(variances).length;
     const msg = offItems === 0
       ? `Confirm stock check?\n\nEverything matched what the app expected (${totalPhys} items). This records the check and resets the count date.`
-      : `Confirm stock check?\n\n${offItems} item(s) differ from the app.\nApp thought: ${totalApp}\nYou counted: ${totalPhys}\nNet variance: ${totalVar>0?'+':''}${totalVar}\n\nThe shelf will be SET to your physical counts and the variance logged.`;
+      : `Confirm stock check?\n\n${offItems} item(s) differ from the app.\nApp thought: ${totalApp}\nYou counted: ${totalPhys}\nNet variance: ${totalVar>0?'+':''}${totalVar}\n\nThe shelf will be SET to your physical counts and the variance logged.`
+        + (madeUp ? `\n\nTomorrow's ${tmrwBags.list.length} made-up bag(s) are allowed for: they stay on the stock until tomorrow's delivery is logged.` : '');
     if (!window.confirm(msg)) return;
     newShelf._date = todayStr();
     newShelf._updated = new Date().toISOString();
-    saveShelf(newShelf, 'stock_check', {staffName: adminName.trim(), date: todayStr(), totalApp, totalPhysical: totalPhys, totalVariance: totalVar, variances});
+    saveShelf(newShelf, 'stock_check', {staffName: adminName.trim(), date: todayStr(), totalApp, totalPhysical: totalPhys, totalVariance: totalVar, variances,
+      ...(madeUp ? {bagsMadeUpFor: tmrw, bagLodges: tmrwBags.list, bagQty: {...tmrwBags.qty}} : {})});
     if (totalVar === 0 && typeof supaAudit === 'function') {
       supaAudit('stock_check', {delta:{}, staffName: adminName.trim(), date: todayStr(), totalApp, totalPhysical: totalPhys, totalVariance: 0, note: 'all matched'});
     }
@@ -1730,6 +1776,7 @@ function StockTab({shelf, saveShelf}) {
         <strong>📋 Physical Stock Check</strong><br/>
         Enter what you actually counted on the shelf. The variance column shows where the app has drifted from reality. On apply, the shelf is SET to your counts and the difference is logged.
       </div>
+      {madeUp && <div className="bags-bar on"><strong>🎒 Tomorrow's {tmrwBags.list.length} bag(s) are made up</strong> ({tmrwBags.list.join(', ')}). "App thinks" is the shelf after those bags, so count only the loose stock.</div>}
       <div style={{marginBottom:12}}>
         <div className="field-label" style={{marginBottom:4}}>Your name (required)</div>
         <input type="text" value={adminName} onChange={e=>setAdminName(e.target.value)} placeholder="Your name"/>
@@ -1737,7 +1784,7 @@ function StockTab({shelf, saveShelf}) {
       <table className="tbl">
         <thead><tr><th>Item</th><th className="center">App thinks</th><th className="center">Counted</th><th className="center">Variance</th></tr></thead>
         <tbody>{ITEMS.map(item => {
-          const app = shelf[item] || 0;
+          const app = (shelf[item] || 0) - bagQ(item);
           const counted = phys[item] ?? 0;
           const v = counted - app;
           const color = v === 0 ? 'var(--text3)' : v < 0 ? '#c62828' : 'var(--amber)';
@@ -1760,7 +1807,7 @@ function StockTab({shelf, saveShelf}) {
       </table>
       <div style={{marginTop:12,padding:'8px 12px',background:'var(--surf2)',borderRadius:8,fontSize:13,fontFamily:'DM Mono,monospace'}}>
         {(() => {
-          let ta=0, tp=0; ITEMS.forEach(i=>{ta+=(shelf[i]||0); tp+=Math.max(0,phys[i]||0);});
+          let ta=0, tp=0; ITEMS.forEach(i=>{ta+=(shelf[i]||0)-bagQ(i); tp+=Math.max(0,phys[i]||0);});
           const tv = tp-ta;
           return <span>App total {ta} · counted {tp} · net variance <strong style={{color: tv===0?'var(--text)':tv<0?'#c62828':'var(--amber)'}}>{tv>0?'+'+tv:tv}</strong></span>;
         })()}
@@ -1858,10 +1905,22 @@ function StockTab({shelf, saveShelf}) {
       {ITEMS.some(i => (shelf[i]??0) < 0) && <div style={{background:'rgba(198,40,40,0.1)',borderLeft:'4px solid #c62828',padding:'8px 12px',borderRadius:6,marginBottom:10,fontSize:12.5,color:'var(--text)'}}>
         Items in red below zero were sent out before the inbound GL delivery was counted in. They'll correct automatically once you log that delivery on the GL Flow tab.
       </div>}
+      <div className={`bags-bar${madeUp?' on':''}`}>
+        <div style={{display:'flex',alignItems:'center',justifyContent:'space-between',gap:8,flexWrap:'wrap'}}>
+          <div>
+            <strong>🎒 Tomorrow ({fmtDate(tmrw)}): {tmrwBags.list.length} bag{tmrwBags.list.length===1?'':'s'}</strong>
+            {tmrwBags.list.length > 0 && <div style={{fontSize:12,color:'var(--text2)',marginTop:2}}>{tmrwBags.list.join(', ')}</div>}
+            {madeUp && <div style={{fontSize:12,marginTop:2}}>Made up{bagsFlag.by ? ' (' + bagsFlag.by + ')' : ''}: the stock check compares against the shelf after these bags.</div>}
+          </div>
+          {tmrwBags.list.length > 0 && <button className={`btn btn-sm ${madeUp?'btn-primary':'btn-ghost'}`} onClick={toggleBags}>
+            {madeUp ? "✓ Tomorrow's bags are made up" : "Tomorrow's bags are made up?"}</button>}
+        </div>
+      </div>
       <div className="stock-grid">
-      {ITEMS.map(item => { const v=shelf[item]??0; return <div key={item} className="stock-item">
+      {ITEMS.map(item => { const v=shelf[item]??0; const b=tmrwBags.qty[item]||0; return <div key={item} className="stock-item">
         <div className="stock-label">{item}</div>
         <div className={`stock-val ${v<=0?'low':v<10?'warn':'ok'}`}>{v}</div>
+        {b > 0 && <div className={`stock-after${madeUp?' on':''}`}>{madeUp ? 'On shelf now' : "After tomorrow's bags"}: {v - b}</div>}
       </div>; })}
       </div>
     </> : <div className="empty"><div className="empty-icon">📦</div>No stock count yet<br/><br/>
